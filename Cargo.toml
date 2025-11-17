@@ -1,0 +1,33 @@
+[package]
+name = "quicknote"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+wgpu-frontend = []
+
+[dependencies]
+gtk = { version = "0.18", features = ["v3_24"] }
+gdk = "0.18"
+glib = "0.18"
+gio = "0.18"
+chrono = "0.4"
+pangocairo = "0.18"
+pango = "0.18"
+unicode-segmentation = "1.11"
+libc = "0.2"
+winit = { version = "0.28", default-features = false, features = ["wayland", "x11"] }
+wgpu = "0.17"
+pollster = "0.3"
+bytemuck = { version = "1.15", features = ["derive"] }
+env_logger = "0.10"
+
+[[bin]]
+name = "quicknote"
+path = "src/main.rs"
+
+[[bin]]
+name = "quicknote_wgpu"
+path = "src/bin/quicknote_wgpu.rs"
+required-features = ["wgpu-frontend"]
