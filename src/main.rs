@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local};
 use gdk::keys::constants as key;
 use gdk::FrameClockPhase;
-use gio::ApplicationFlags; // Correct import for flags
+use gio::{spawn_blocking, ApplicationFlags}; // Correct import for flags
 use glib::{ControlFlow, Propagation}; // Signal return types and frame callbacks
 use gtk::prelude::*;
 use gtk::{
@@ -11,7 +11,7 @@ use gtk::{
 use pango::{FontDescription, WrapMode};
 use quicknote::editor::{apply_editor_command, save_note_to_disk, EditorCommand, EditorState};
 use quicknote::render_cache::RenderCache;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -89,6 +89,7 @@ struct StatusSnapshot {
     last_metadata_revision: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
 enum SaveIntent {
     KeepOpen,
     CloseWindow,
@@ -341,17 +342,18 @@ fn build_ui(app: &Application) {
                 let cache = render_cache.borrow();
                 cache.needs_rebuild(generation, usable_width)
             };
-            let text_owned = if needs_rebuild {
-                Some(state.text_for_render().to_string())
+            let text_guard = if needs_rebuild {
+                Some(state.render_text())
             } else {
                 None
             };
+            let text_slice = text_guard.as_ref().map(|snapshot| snapshot.as_str());
             drop(state);
 
             let prepared = render_cache.borrow_mut().prepare(
                 widget,
                 &font_description,
-                text_owned.as_deref(),
+                text_slice,
                 usable_width,
                 cursor_index,
                 generation,
@@ -393,11 +395,11 @@ fn build_ui(app: &Application) {
 
             let text_snapshot = {
                 let mut state = editor_state.borrow_mut();
-                state.text_for_render().to_string()
+                state.render_text()
             };
 
             let caret_target = {
-                let layout = widget.create_pango_layout(Some(&text_snapshot));
+                let layout = widget.create_pango_layout(Some(text_snapshot.as_str()));
                 layout.set_font_description(Some(&font_description));
                 layout.set_wrap(WrapMode::WordChar);
                 layout.set_spacing((3 * pango::SCALE) as i32);
@@ -441,6 +443,7 @@ fn build_ui(app: &Application) {
 
     let save_metadata = Rc::new(RefCell::new(SaveMetadata::default()));
     let status_snapshot = Rc::new(RefCell::new(StatusSnapshot::default()));
+    let status_dirty = Rc::new(Cell::new(true));
 
     {
         let entry = title_entry.clone();
@@ -449,6 +452,7 @@ fn build_ui(app: &Application) {
         let feedback = feedback_label.clone();
         let metadata = save_metadata.clone();
         let snapshot = status_snapshot.clone();
+        let status_dirty_flag = status_dirty.clone();
         let window_ref = window.clone();
         save_button.connect_clicked(move |_| {
             trigger_save(
@@ -458,6 +462,7 @@ fn build_ui(app: &Application) {
                 &feedback,
                 &metadata,
                 &snapshot,
+                &status_dirty_flag,
                 &window_ref,
                 SaveIntent::KeepOpen,
             );
@@ -471,6 +476,7 @@ fn build_ui(app: &Application) {
         let feedback = feedback_label.clone();
         let metadata = save_metadata.clone();
         let snapshot = status_snapshot.clone();
+        let status_dirty_flag = status_dirty.clone();
         let window_ref = window.clone();
         save_close_button.connect_clicked(move |_| {
             trigger_save(
@@ -480,6 +486,7 @@ fn build_ui(app: &Application) {
                 &feedback,
                 &metadata,
                 &snapshot,
+                &status_dirty_flag,
                 &window_ref,
                 SaveIntent::CloseWindow,
             );
@@ -502,20 +509,24 @@ fn build_ui(app: &Application) {
         &status_snapshot,
         true,
     );
+    status_dirty.set(false);
 
     {
         let editor_state_status = editor_state.clone();
         let status_label_status = status_label.clone();
         let save_metadata_status = save_metadata.clone();
         let status_snapshot_status = status_snapshot.clone();
-        glib::timeout_add_local(Duration::from_millis(150), move || {
-            refresh_document_status(
-                &editor_state_status,
-                &status_label_status,
-                &save_metadata_status,
-                &status_snapshot_status,
-                false,
-            );
+        let status_dirty_timer = status_dirty.clone();
+        glib::timeout_add_local(Duration::from_millis(350), move || {
+            if status_dirty_timer.replace(false) {
+                refresh_document_status(
+                    &editor_state_status,
+                    &status_label_status,
+                    &save_metadata_status,
+                    &status_snapshot_status,
+                    false,
+                );
+            }
             ControlFlow::Continue
         });
     }
@@ -531,21 +542,13 @@ fn build_ui(app: &Application) {
         let editor_state = editor_state.clone();
         let frame_state = frame_state.clone();
         let im_context_keys = im_context.clone();
-        let status_label_keys = status_label.clone();
-        let metadata_keys = save_metadata.clone();
-        let snapshot_keys = status_snapshot.clone();
+        let status_dirty_keys = status_dirty.clone();
         editor_surface.connect_key_press_event(move |widget, event| {
             if im_context_keys.filter_keypress(event) {
                 request_frame(widget, &frame_state);
                 widget.queue_draw();
                 flush_display();
-                refresh_document_status(
-                    &editor_state,
-                    &status_label_keys,
-                    &metadata_keys,
-                    &snapshot_keys,
-                    false,
-                );
+                status_dirty_keys.set(true);
                 return Propagation::Stop;
             }
 
@@ -601,13 +604,7 @@ fn build_ui(app: &Application) {
                 request_frame(widget, &frame_state);
                 widget.queue_draw();
                 flush_display();
-                refresh_document_status(
-                    &editor_state,
-                    &status_label_keys,
-                    &metadata_keys,
-                    &snapshot_keys,
-                    false,
-                );
+                status_dirty_keys.set(true);
                 Propagation::Stop
             } else {
                 Propagation::Proceed
@@ -629,9 +626,7 @@ fn build_ui(app: &Application) {
         let editor_state = editor_state.clone();
         let frame_state = frame_state.clone();
         let surface = editor_surface.clone();
-        let status_label_commit = status_label.clone();
-        let metadata_commit = save_metadata.clone();
-        let snapshot_commit = status_snapshot.clone();
+        let status_dirty_commit = status_dirty.clone();
         im_context.connect_commit(move |_, text| {
             if text.is_empty() {
                 return;
@@ -643,13 +638,7 @@ fn build_ui(app: &Application) {
             request_frame(&surface, &frame_state);
             surface.queue_draw();
             flush_display();
-            refresh_document_status(
-                &editor_state,
-                &status_label_commit,
-                &metadata_commit,
-                &snapshot_commit,
-                false,
-            );
+            status_dirty_commit.set(true);
         });
     }
 
@@ -676,6 +665,7 @@ fn build_ui(app: &Application) {
     let feedback_label_clone = feedback_label.clone();
     let metadata_clone = save_metadata.clone();
     let snapshot_clone = status_snapshot.clone();
+    let status_dirty_clone = status_dirty.clone();
 
     window.connect_key_press_event(move |win, event| {
         let keyval = event.keyval();
@@ -700,6 +690,7 @@ fn build_ui(app: &Application) {
                         &feedback_label_clone,
                         &metadata_clone,
                         &snapshot_clone,
+                        &status_dirty_clone,
                         &window_clone,
                         SaveIntent::CloseWindow,
                     );
@@ -713,6 +704,7 @@ fn build_ui(app: &Application) {
                         &feedback_label_clone,
                         &metadata_clone,
                         &snapshot_clone,
+                        &status_dirty_clone,
                         &window_clone,
                         SaveIntent::KeepOpen,
                     );
@@ -736,30 +728,73 @@ fn trigger_save(
     feedback_label: &Label,
     metadata: &Rc<RefCell<SaveMetadata>>,
     snapshot: &Rc<RefCell<StatusSnapshot>>,
+    status_dirty: &Rc<Cell<bool>>,
     window: &ApplicationWindow,
     intent: SaveIntent,
 ) {
     let title_text = entry.text().to_string();
-    let content_text = editor.borrow().text_snapshot();
-    match save_note_to_disk(&title_text, &content_text) {
-        Ok(path) => {
-            {
-                let mut state = editor.borrow_mut();
-                state.mark_clean();
+    let (content_text, snapshot_generation) = {
+        let state = editor.borrow();
+        (state.text_snapshot(), state.render_generation())
+    };
+    feedback_label.set_text("Saving…");
+
+    #[allow(deprecated)]
+    let (sender, receiver) =
+        glib::MainContext::channel::<(Result<PathBuf, String>, u64)>(glib::Priority::default());
+    spawn_blocking(move || {
+        let result = save_note_to_disk(&title_text, content_text).map_err(|err| err.to_string());
+        let _ = sender.send((result, snapshot_generation));
+    });
+
+    let editor_clone = editor.clone();
+    let status_label_clone = status_label.clone();
+    let feedback_clone = feedback_label.clone();
+    let metadata_clone = metadata.clone();
+    let snapshot_clone = snapshot.clone();
+    let window_clone = window.clone();
+    let status_dirty_clone = status_dirty.clone();
+    let intent_copy = intent;
+
+    receiver.attach(None, move |(result, generation)| {
+        match result {
+            Ok(path) => {
+                {
+                    let mut state = editor_clone.borrow_mut();
+                    if state.render_generation() == generation {
+                        state.mark_clean();
+                    }
+                }
+                {
+                    metadata_clone.borrow_mut().record_success(path.clone());
+                }
+                refresh_document_status(
+                    &editor_clone,
+                    &status_label_clone,
+                    &metadata_clone,
+                    &snapshot_clone,
+                    true,
+                );
+                status_dirty_clone.set(false);
+                feedback_clone.set_text(&format!("Saved to {}", short_display_path(&path)));
+                if matches!(intent_copy, SaveIntent::CloseWindow) {
+                    window_clone.close();
+                }
             }
-            {
-                metadata.borrow_mut().record_success(path.clone());
-            }
-            refresh_document_status(editor, status_label, metadata, snapshot, true);
-            feedback_label.set_text(&format!("Saved to {}", short_display_path(&path)));
-            if matches!(intent, SaveIntent::CloseWindow) {
-                window.close();
+            Err(err) => {
+                feedback_clone.set_text(&format!("Save failed: {err}"));
+                refresh_document_status(
+                    &editor_clone,
+                    &status_label_clone,
+                    &metadata_clone,
+                    &snapshot_clone,
+                    true,
+                );
+                status_dirty_clone.set(false);
             }
         }
-        Err(err) => {
-            feedback_label.set_text(&format!("Save failed: {err}"));
-        }
-    }
+        ControlFlow::Break
+    });
 }
 
 fn refresh_document_status(
@@ -769,14 +804,31 @@ fn refresh_document_status(
     snapshot: &Rc<RefCell<StatusSnapshot>>,
     force: bool,
 ) {
-    let state = editor.borrow();
-    let stats = state.document_stats();
-    let generation = state.render_generation();
-    let dirty = state.is_dirty();
-    drop(state);
+    let (generation, dirty) = {
+        let state = editor.borrow();
+        (state.render_generation(), state.is_dirty())
+    };
+    let revision = metadata.borrow().revision;
 
-    let meta = metadata.borrow();
-    let revision = meta.revision;
+    let should_update = {
+        let mut cached = snapshot.borrow_mut();
+        let needs = force
+            || cached.last_generation != Some(generation)
+            || cached.last_dirty != Some(dirty)
+            || cached.last_metadata_revision != Some(revision);
+        if needs {
+            cached.last_generation = Some(generation);
+            cached.last_dirty = Some(dirty);
+            cached.last_metadata_revision = Some(revision);
+        }
+        needs
+    };
+
+    if !should_update {
+        return;
+    }
+
+    let stats = editor.borrow().document_stats();
     let mut text = format!(
         "{} lines • {} words • {} chars",
         stats.lines, stats.words, stats.characters
@@ -787,6 +839,7 @@ fn refresh_document_status(
         text.push_str(" • up to date");
     }
 
+    let meta = metadata.borrow();
     if let Some(path) = &meta.path {
         text.push_str(" • ");
         text.push_str(&short_display_path(path));
@@ -795,20 +848,7 @@ fn refresh_document_status(
     if let Some(timestamp) = meta.timestamp.as_ref() {
         text.push_str(&format!(" @ {}", timestamp.format("%H:%M:%S")));
     }
-    drop(meta);
 
-    let mut cached = snapshot.borrow_mut();
-    let should_update = force
-        || cached.last_generation != Some(generation)
-        || cached.last_dirty != Some(dirty)
-        || cached.last_metadata_revision != Some(revision);
-    if !should_update {
-        return;
-    }
-    cached.last_generation = Some(generation);
-    cached.last_dirty = Some(dirty);
-    cached.last_metadata_revision = Some(revision);
-    drop(cached);
     label.set_text(&text);
 }
 

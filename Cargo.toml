@@ -16,6 +16,7 @@ chrono = "0.4"
 pangocairo = "0.18"
 pango = "0.18"
 unicode-segmentation = "1.11"
+ropey = "1.6"
 libc = "0.2"
 winit = { version = "0.28", default-features = false, features = ["wayland", "x11"] }
 wgpu = "0.17"

@@ -1,18 +1,20 @@
 use chrono::Local;
+use ropey::{Rope, RopeSlice};
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
+
+const GRAPHEME_LOOKBACK: usize = 256;
 
 #[derive(Debug)]
 pub struct EditorState {
-    lines: Vec<String>,
-    cursor_line: usize,
-    cursor_col: usize,
+    text: Rope,
+    cursor_char: usize,
     preferred_col: Option<usize>,
-    render_cache: String,
-    render_dirty: bool,
+    render_cache: Option<Rc<String>>,
     render_generation: u64,
     content_dirty: bool,
 }
@@ -34,185 +36,142 @@ pub enum EditorCommand {
 impl EditorState {
     pub fn new() -> Self {
         Self {
-            lines: vec![String::new()],
-            cursor_line: 0,
-            cursor_col: 0,
+            text: Rope::new(),
+            cursor_char: 0,
             preferred_col: None,
-            render_cache: String::new(),
-            render_dirty: true,
+            render_cache: None,
             render_generation: 0,
             content_dirty: false,
         }
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        for grapheme in text.graphemes(true) {
-            if grapheme == "\n" {
-                self.insert_newline();
-            } else {
-                self.insert_grapheme(grapheme);
-            }
+        if text.is_empty() {
+            return;
         }
+        self.text.insert(self.cursor_char, text);
+        self.cursor_char += text.chars().count();
+        self.preferred_col = None;
+        self.mark_text_dirty();
     }
 
     pub fn insert_newline(&mut self) {
-        let line = self
-            .lines
-            .get_mut(self.cursor_line)
-            .expect("editor line missing during newline");
-        let byte_idx = byte_index_for_grapheme(line, self.cursor_col);
-        let tail = line.split_off(byte_idx);
-        self.lines.insert(self.cursor_line + 1, tail);
-        self.cursor_line += 1;
-        self.cursor_col = 0;
-        self.mark_text_dirty();
-        self.preferred_col = None;
+        self.insert_text("\n");
     }
 
     pub fn delete_backward(&mut self) {
-        if self.cursor_col > 0 {
-            let line = &mut self.lines[self.cursor_line];
-            let end = byte_index_for_grapheme(line, self.cursor_col);
-            let start = byte_index_for_grapheme(line, self.cursor_col - 1);
-            line.drain(start..end);
-            self.cursor_col -= 1;
-            self.mark_text_dirty();
-        } else if self.cursor_line > 0 {
-            let tail = self.lines.remove(self.cursor_line);
-            self.cursor_line -= 1;
-            let line = &mut self.lines[self.cursor_line];
-            let line_len = grapheme_count(line);
-            line.push_str(&tail);
-            self.cursor_col = line_len;
-            self.mark_text_dirty();
+        if self.cursor_char == 0 {
+            return;
         }
+        let start = self.prev_grapheme_boundary(self.cursor_char);
+        self.text.remove(start..self.cursor_char);
+        self.cursor_char = start;
         self.preferred_col = None;
-        self.ensure_line_present();
+        self.mark_text_dirty();
     }
 
     pub fn delete_forward(&mut self) {
-        let line_len = grapheme_count(&self.lines[self.cursor_line]);
-        if self.cursor_col < line_len {
-            let line = &mut self.lines[self.cursor_line];
-            let start = byte_index_for_grapheme(line, self.cursor_col);
-            let end = byte_index_for_grapheme(line, self.cursor_col + 1);
-            line.drain(start..end);
-            self.mark_text_dirty();
-        } else if self.cursor_line + 1 < self.lines.len() {
-            let next_line = self.lines.remove(self.cursor_line + 1);
-            self.lines[self.cursor_line].push_str(&next_line);
-            self.mark_text_dirty();
+        if self.cursor_char >= self.text.len_chars() {
+            return;
         }
+        let end = self.next_grapheme_boundary(self.cursor_char);
+        self.text.remove(self.cursor_char..end);
         self.preferred_col = None;
-        self.ensure_line_present();
+        self.mark_text_dirty();
     }
 
     pub fn move_left(&mut self) {
-        if self.cursor_col > 0 {
-            self.cursor_col -= 1;
-        } else if self.cursor_line > 0 {
-            self.cursor_line -= 1;
-            self.cursor_col = grapheme_count(&self.lines[self.cursor_line]);
+        if self.cursor_char == 0 {
+            return;
         }
+        self.cursor_char = self.prev_grapheme_boundary(self.cursor_char);
         self.preferred_col = None;
     }
 
     pub fn move_right(&mut self) {
-        let line_len = grapheme_count(&self.lines[self.cursor_line]);
-        if self.cursor_col < line_len {
-            self.cursor_col += 1;
-        } else if self.cursor_line + 1 < self.lines.len() {
-            self.cursor_line += 1;
-            self.cursor_col = 0;
+        if self.cursor_char >= self.text.len_chars() {
+            return;
         }
+        self.cursor_char = self.next_grapheme_boundary(self.cursor_char);
         self.preferred_col = None;
     }
 
     pub fn move_up(&mut self) {
-        if self.cursor_line == 0 {
+        let (line_idx, col) = self.cursor_line_col();
+        if line_idx == 0 {
+            self.cursor_char = 0;
+            self.preferred_col = Some(col);
             return;
         }
-        let target_col = self.preferred_col.unwrap_or(self.cursor_col);
-        self.cursor_line -= 1;
-        let line_len = grapheme_count(&self.lines[self.cursor_line]);
-        self.cursor_col = target_col.min(line_len);
+        let target_col = self.preferred_col.unwrap_or(col);
+        self.move_to_line_col(line_idx - 1, target_col);
         self.preferred_col = Some(target_col);
     }
 
     pub fn move_down(&mut self) {
-        if self.cursor_line + 1 >= self.lines.len() {
+        let (line_idx, col) = self.cursor_line_col();
+        let total_lines = self.text.len_lines();
+        if line_idx + 1 >= total_lines {
             return;
         }
-        let target_col = self.preferred_col.unwrap_or(self.cursor_col);
-        self.cursor_line += 1;
-        let line_len = grapheme_count(&self.lines[self.cursor_line]);
-        self.cursor_col = target_col.min(line_len);
+        let target_col = self.preferred_col.unwrap_or(col);
+        self.move_to_line_col(line_idx + 1, target_col);
         self.preferred_col = Some(target_col);
     }
 
     pub fn move_line_start(&mut self) {
-        self.cursor_col = 0;
+        let line_idx = self
+            .text
+            .char_to_line(self.cursor_char.min(self.text.len_chars()));
+        self.cursor_char = self.text.line_to_char(line_idx);
         self.preferred_col = None;
     }
 
     pub fn move_line_end(&mut self) {
-        self.cursor_col = grapheme_count(&self.lines[self.cursor_line]);
+        let line_idx = self
+            .text
+            .char_to_line(self.cursor_char.min(self.text.len_chars()));
+        let line_slice = self.text.line(line_idx);
+        let line_len = line_content_len(line_slice);
+        self.cursor_char = self.text.line_to_char(line_idx) + line_len;
         self.preferred_col = None;
     }
 
-    pub fn text_for_render(&mut self) -> &str {
-        if self.render_dirty {
-            self.render_cache.clear();
-            for (idx, line) in self.lines.iter().enumerate() {
-                if idx > 0 {
-                    self.render_cache.push('\n');
-                }
-                self.render_cache.push_str(line);
-            }
-            self.render_dirty = false;
-        }
-        &self.render_cache
-    }
-
-    pub fn text_snapshot(&self) -> String {
-        let mut out = String::new();
-        for (idx, line) in self.lines.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
-            out.push_str(line);
-        }
-        out
+    pub fn set_cursor_from_byte(&mut self, byte_idx: usize) {
+        let clamped_byte = byte_idx.min(self.text.len_bytes());
+        self.cursor_char = self.text.byte_to_char(clamped_byte);
+        self.preferred_col = None;
     }
 
     pub fn cursor_byte_index(&self) -> usize {
-        let mut total = 0;
-        for (idx, line) in self.lines.iter().enumerate() {
-            if idx == self.cursor_line {
-                total += byte_index_for_grapheme(line, self.cursor_col);
-                break;
-            }
-            total += line.len();
-            if idx + 1 < self.lines.len() {
-                total += 1;
-            }
+        self.text
+            .char_to_byte(self.cursor_char.min(self.text.len_chars()))
+    }
+
+    pub fn render_text(&mut self) -> Rc<String> {
+        if self.render_cache.is_none() {
+            let snapshot = Rc::new(self.text.to_string());
+            self.render_cache = Some(snapshot);
         }
-        total
+        self.render_cache
+            .as_ref()
+            .expect("render cache must exist")
+            .clone()
+    }
+
+    pub fn render_generation(&self) -> u64 {
+        self.render_generation
     }
 
     pub fn document_stats(&self) -> DocumentStats {
-        let lines = self.lines.len().max(1);
-        let mut characters = 0usize;
         let mut words = 0usize;
-        for line in &self.lines {
-            characters += grapheme_count(line);
-            words += line.split_whitespace().count();
+        for chunk in self.text.chunks() {
+            words += chunk.split_whitespace().count();
         }
-
         DocumentStats {
-            lines,
+            lines: self.text.len_lines().max(1),
             words,
-            characters,
+            characters: self.text.len_chars(),
         }
     }
 
@@ -224,60 +183,61 @@ impl EditorState {
         self.content_dirty = false;
     }
 
-    pub fn set_cursor_from_byte(&mut self, byte_idx: usize) {
-        let mut remaining = byte_idx;
-        for (idx, line) in self.lines.iter().enumerate() {
-            let line_bytes = line.len();
-            if remaining <= line_bytes {
-                self.cursor_line = idx;
-                self.cursor_col = grapheme_index_at_byte(line, remaining);
-                self.preferred_col = None;
-                return;
+    pub fn text_snapshot(&self) -> Rope {
+        self.text.clone()
+    }
+
+    fn prev_grapheme_boundary(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        let start = pos.saturating_sub(GRAPHEME_LOOKBACK);
+        let slice = self.text.slice(start..pos);
+        let slice_str = slice.to_string();
+        let mut current = start;
+        for grapheme in slice_str.graphemes(true) {
+            let grapheme_len = grapheme.chars().count();
+            if current + grapheme_len >= pos {
+                return current;
             }
-            remaining = remaining.saturating_sub(line_bytes);
-            if idx + 1 < self.lines.len() {
-                if remaining == 0 {
-                    self.cursor_line = idx + 1;
-                    self.cursor_col = 0;
-                    self.preferred_col = None;
-                    return;
-                }
-                remaining = remaining.saturating_sub(1);
-            }
+            current += grapheme_len;
         }
-        if let Some(last) = self.lines.len().checked_sub(1) {
-            self.cursor_line = last;
-            self.cursor_col = grapheme_count(&self.lines[last]);
-            self.preferred_col = None;
-        }
+        start
     }
 
-    pub fn render_generation(&self) -> u64 {
-        self.render_generation
-    }
-
-    fn insert_grapheme(&mut self, grapheme: &str) {
-        let line = self
-            .lines
-            .get_mut(self.cursor_line)
-            .expect("editor line missing during insert");
-        let byte_idx = byte_index_for_grapheme(line, self.cursor_col);
-        line.insert_str(byte_idx, grapheme);
-        self.cursor_col += 1;
-        self.mark_text_dirty();
-        self.preferred_col = None;
-    }
-
-    fn ensure_line_present(&mut self) {
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-            self.cursor_line = 0;
-            self.cursor_col = 0;
+    fn next_grapheme_boundary(&self, pos: usize) -> usize {
+        let total = self.text.len_chars();
+        if pos >= total {
+            return total;
         }
+        let end = (pos + GRAPHEME_LOOKBACK).min(total);
+        let slice = self.text.slice(pos..end);
+        let slice_str = slice.to_string();
+        let current = pos;
+        for grapheme in slice_str.graphemes(true) {
+            let grapheme_len = grapheme.chars().count();
+            return (current + grapheme_len).min(total);
+        }
+        total
+    }
+
+    fn cursor_line_col(&self) -> (usize, usize) {
+        let clamped = self.cursor_char.min(self.text.len_chars());
+        let line_idx = self.text.char_to_line(clamped);
+        let line_start = self.text.line_to_char(line_idx);
+        (line_idx, clamped - line_start)
+    }
+
+    fn move_to_line_col(&mut self, line_idx: usize, target_col: usize) {
+        let safe_line = line_idx.min(self.text.len_lines().saturating_sub(1));
+        let line_slice = self.text.line(safe_line);
+        let line_len = line_content_len(line_slice);
+        let clamped_col = target_col.min(line_len);
+        self.cursor_char = self.text.line_to_char(safe_line) + clamped_col;
     }
 
     fn mark_text_dirty(&mut self) {
-        self.render_dirty = true;
+        self.render_cache = None;
         self.render_generation = self.render_generation.wrapping_add(1);
         self.content_dirty = true;
     }
@@ -298,7 +258,7 @@ pub fn apply_editor_command(state: &mut EditorState, command: EditorCommand) {
     }
 }
 
-pub fn save_note_to_disk(title: &str, content: &str) -> Result<PathBuf, std::io::Error> {
+pub fn save_note_to_disk(title: &str, content: Rope) -> Result<PathBuf, std::io::Error> {
     let safe_title = if title.is_empty() {
         "untitled".to_string()
     } else {
@@ -323,28 +283,32 @@ pub fn save_note_to_disk(title: &str, content: &str) -> Result<PathBuf, std::io:
     let filename = format!("{}_{}.txt", now.format("%Y-%m-%d_%H-%M"), slug);
     let file_path = note_dir.join(filename);
     let mut file = File::create(&file_path)?;
-    writeln!(file, "# {}\n\n{}", safe_title, content)?;
+    writeln!(file, "# {}", safe_title)?;
+    writeln!(file)?;
+
+    let needs_trailing_newline = match content.len_chars() {
+        0 => true,
+        len => content.char(len - 1) != '\n',
+    };
+
+    content.write_to(&mut file)?;
+    if needs_trailing_newline {
+        writeln!(file)?;
+    } else {
+        file.flush()?;
+    }
+
     Ok(file_path)
 }
 
-fn grapheme_count(line: &str) -> usize {
-    line.graphemes(true).count()
-}
-
-fn byte_index_for_grapheme(line: &str, col: usize) -> usize {
-    if col == 0 {
-        return 0;
+fn line_content_len(line: RopeSlice) -> usize {
+    let mut len = line.len_chars();
+    if len > 0 {
+        if line.char(len - 1) == '\n' {
+            len -= 1;
+        }
     }
-    line.grapheme_indices(true)
-        .nth(col)
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| line.len())
-}
-
-fn grapheme_index_at_byte(line: &str, byte_idx: usize) -> usize {
-    line.grapheme_indices(true)
-        .take_while(|(idx, _)| *idx < byte_idx)
-        .count()
+    len
 }
 
 pub type SharedEditor = RefCell<EditorState>;

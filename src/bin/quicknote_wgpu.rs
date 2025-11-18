@@ -65,7 +65,7 @@ fn main() {
                 }
                 if should_save(&input, modifiers) {
                     let content = editor.text_snapshot();
-                    let _ = save_note_to_disk("wgpu-note", &content);
+                    let _ = save_note_to_disk("wgpu-note", content);
                 }
                 if should_quit(&input) {
                     *control_flow = ControlFlow::Exit;
@@ -110,7 +110,7 @@ fn handle_keyboard(
             }
             VirtualKeyCode::S => {
                 let content = editor.text_snapshot();
-                let _ = save_note_to_disk("wgpu-note", &content);
+                let _ = save_note_to_disk("wgpu-note", content);
                 return false;
             }
             _ => {}
@@ -177,8 +177,8 @@ fn render_scene(
     layout.set_wrap(WrapMode::WordChar);
     layout.set_spacing((3 * pango::SCALE) as i32);
     layout.set_width(((tex_width as f64 - TEXT_MARGIN * 2.0) * pango::SCALE as f64) as i32);
-    let text = editor.text_for_render().to_string();
-    layout.set_text(&text);
+    let text_snapshot = editor.render_text();
+    layout.set_text(text_snapshot.as_str());
 
     ctx.save().ok();
     ctx.translate(TEXT_MARGIN, TEXT_MARGIN);
