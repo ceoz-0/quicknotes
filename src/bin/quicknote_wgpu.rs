@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use pango::{self, WrapMode};
-use pangocairo;
 use quicknote::editor::{apply_editor_command, save_note_to_disk, EditorCommand, EditorState};
 use wgpu::util::DeviceExt;
 use winit::event::{
@@ -175,7 +174,7 @@ fn render_scene(
     let layout = pangocairo::functions::create_layout(&ctx);
     layout.set_font_description(Some(font));
     layout.set_wrap(WrapMode::WordChar);
-    layout.set_spacing((3 * pango::SCALE) as i32);
+    layout.set_spacing(3 * pango::SCALE);
     layout.set_width(((tex_width as f64 - TEXT_MARGIN * 2.0) * pango::SCALE as f64) as i32);
     let text_snapshot = editor.render_text();
     layout.set_text(text_snapshot.as_str());

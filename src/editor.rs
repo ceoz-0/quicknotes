@@ -33,6 +33,12 @@ pub enum EditorCommand {
     InsertTab,
 }
 
+impl Default for EditorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EditorState {
     pub fn new() -> Self {
         Self {
@@ -213,10 +219,9 @@ impl EditorState {
         let end = (pos + GRAPHEME_LOOKBACK).min(total);
         let slice = self.text.slice(pos..end);
         let slice_str = slice.to_string();
-        let current = pos;
-        for grapheme in slice_str.graphemes(true) {
+        if let Some(grapheme) = slice_str.graphemes(true).next() {
             let grapheme_len = grapheme.chars().count();
-            return (current + grapheme_len).min(total);
+            return (pos + grapheme_len).min(total);
         }
         total
     }
@@ -303,10 +308,8 @@ pub fn save_note_to_disk(title: &str, content: Rope) -> Result<PathBuf, std::io:
 
 fn line_content_len(line: RopeSlice) -> usize {
     let mut len = line.len_chars();
-    if len > 0 {
-        if line.char(len - 1) == '\n' {
-            len -= 1;
-        }
+    if len > 0 && line.char(len - 1) == '\n' {
+        len -= 1;
     }
     len
 }

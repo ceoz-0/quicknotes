@@ -402,7 +402,7 @@ fn build_ui(app: &Application) {
                 let layout = widget.create_pango_layout(Some(text_snapshot.as_str()));
                 layout.set_font_description(Some(&font_description));
                 layout.set_wrap(WrapMode::WordChar);
-                layout.set_spacing((3 * pango::SCALE) as i32);
+                layout.set_spacing(3 * pango::SCALE);
                 layout.set_width((usable_width * scale) as i32);
                 let (success, index, trailing) = layout.xy_to_index(pointer_x, pointer_y);
                 if success {
@@ -721,6 +721,7 @@ fn build_ui(app: &Application) {
     title_entry.grab_focus();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trigger_save(
     entry: &Entry,
     editor: &Rc<RefCell<EditorState>>,

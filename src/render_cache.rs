@@ -4,7 +4,7 @@ use pango::{FontDescription, WrapMode};
 use pangocairo::cairo::{Content, Context, RecordingSurface};
 use pangocairo::functions::{show_layout, update_layout};
 
-const LAYOUT_SPACING: i32 = (3 * pango::SCALE) as i32;
+const LAYOUT_SPACING: i32 = 3 * pango::SCALE;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CursorMetrics {
@@ -28,13 +28,14 @@ struct CachedLayout {
     generation: u64,
 }
 
+#[derive(Default)]
 pub struct RenderCache {
     cached: Option<CachedLayout>,
 }
 
 impl RenderCache {
     pub fn new() -> Self {
-        Self { cached: None }
+        Self::default()
     }
 
     pub fn needs_rebuild(&self, generation: u64, usable_width: f64) -> bool {
@@ -47,6 +48,7 @@ impl RenderCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         widget: &DrawingArea,
