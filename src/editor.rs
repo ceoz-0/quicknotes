@@ -193,6 +193,30 @@ impl EditorState {
         self.text.clone()
     }
 
+    pub fn set_text(&mut self, content: &str) {
+        self.text = Rope::from_str(content);
+        self.cursor_char = 0;
+        self.preferred_col = None;
+        self.render_cache = None;
+        self.render_generation = self.render_generation.wrapping_add(1);
+        self.content_dirty = false;
+    }
+
+    pub fn replace_range_bytes(&mut self, start_byte: usize, end_byte: usize, replacement: &str) {
+        let bounded_start = start_byte.min(self.text.len_bytes());
+        let bounded_end = end_byte.min(self.text.len_bytes());
+        if bounded_start >= bounded_end {
+            return;
+        }
+        let start_char = self.text.byte_to_char(bounded_start);
+        let end_char = self.text.byte_to_char(bounded_end);
+        self.text.remove(start_char..end_char);
+        self.text.insert(self.text.byte_to_char(bounded_start), replacement);
+        self.cursor_char = self.text.byte_to_char(bounded_start + replacement.len());
+        self.preferred_col = None;
+        self.mark_text_dirty();
+    }
+
     fn prev_grapheme_boundary(&self, pos: usize) -> usize {
         if pos == 0 {
             return 0;

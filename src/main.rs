@@ -5,14 +5,20 @@ use gio::{spawn_blocking, ApplicationFlags}; // Correct import for flags
 use glib::{ControlFlow, Propagation}; // Signal return types and frame callbacks
 use gtk::prelude::*;
 use gtk::{
-    glib, Application, ApplicationWindow, Button, CssProvider, DrawingArea, Entry, HeaderBar,
-    IMMulticontext, Label, StyleContext, WindowPosition,
+    glib, Application, ApplicationWindow, Button, CheckButton, CssProvider, DialogFlags, DrawingArea,
+    Entry, FileChooserAction, FileChooserDialog, HeaderBar, IMMulticontext, Label, MessageType,
+    Orientation, ResponseType, StyleContext, WindowPosition,
 };
 use pango::{FontDescription, WrapMode};
 use quicknote::editor::{apply_editor_command, save_note_to_disk, EditorCommand, EditorState};
+use quicknote::persistence::{
+    clear_autosave, load_autosave, load_preferences, save_autosave, save_preferences, PersistedPreferences,
+};
 use quicknote::render_cache::RenderCache;
+use quicknote::search::{find_all, MatchKind};
 use std::cell::{Cell, RefCell};
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -26,6 +32,8 @@ const CURSOR_WIDTH: f64 = 2.0;
 const FG_COLOR: (f64, f64, f64) = (0.804, 0.839, 0.957);
 const CURSOR_COLOR: (f64, f64, f64) = (0.960, 0.760, 0.905);
 const BG_COLOR: (f64, f64, f64) = (0.117, 0.117, 0.180);
+const AUTOSAVE_INTERVAL_SECS: u64 = 20;
+const PREF_SAVE_INTERVAL_SECS: u64 = 60;
 
 // --- Styling (Catppuccin Mocha) ---
 const CSS_STYLE: &str = r#"
@@ -64,6 +72,10 @@ const CSS_STYLE: &str = r#"
     .dim-label {
         color: #6c7086;
         font-size: 11px;
+    }
+    .status-bar {
+        color: #94e2d5;
+        font-size: 12px;
     }
 "#;
 
@@ -259,6 +271,9 @@ fn build_ui(app: &Application) {
     let save_button = Button::with_label("Save");
     save_button.set_tooltip_text(Some("Ctrl+S"));
     header.pack_end(&save_button);
+    header.pack_end(&copy_button);
+
+    let copy_button = Button::with_label("Copy");
 
     // Layout Container
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
